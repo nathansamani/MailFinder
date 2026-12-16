@@ -1,0 +1,106 @@
+{
+ "version": 1,
+ "values": [
+  {
+   "name": "threads",
+   "group": "réseau",
+   "value": 10,
+   "unit": "pages",
+   "source": "settings form/ed_threads"
+  },
+  {
+   "name": "attempts per page",
+   "group": "réseau",
+   "value": 3,
+   "source": "settings form, ed_retries"
+  },
+  {
+   "name": "timeouts before skipping a site",
+   "group": "réseau",
+   "value": 3,
+   "source": "settings form, ed_skiptimeoutdomain"
+  },
+  {
+   "name": "longest address part",
+   "group": "détection",
+   "value": 55,
+   "unit": "characters",
+   "source": "MailboxSearch_com.dll, function 0x6db260"
+  },
+  {
+   "name": "characters before @",
+   "group": "détection",
+   "value": "a-z A-Z 0-9 - _ . (and +)",
+   "source": "MailboxSearch_com.dll, table 0x6d9b20"
+  },
+  {
+   "name": "characters after @",
+   "group": "détection",
+   "value": "a-z A-Z 0-9 - .",
+   "source": "MailboxSearch_com.dll, table 0x6d9bd0"
+  },
+  {
+   "name": "hidden @ and dot spellings decoded",
+   "group": "détection",
+   "value": true,
+   "source": "MailboxSearch_com.dll, function 0x6da918"
+  },
+  {
+   "name": "default search type",
+   "group": "recherche",
+   "value": "fast",
+   "source": "advanced search form, rb_simple"
+  },
+  {
+   "name": "page timeout",
+   "group": "réseau",
+   "value": 20,
+   "unit": "s",
+   "estimated": true
+  },
+  {
+   "name": "follow robots.txt",
+   "group": "réseau",
+   "value": true,
+   "estimated": true
+  },
+  {
+   "name": "pause between pages of a site",
+   "group": "réseau",
+   "value": 0.3,
+   "unit": "s",
+   "estimated": true
+  },
+  {
+   "name": "pause between web searches",
+   "group": "réseau",
+   "value": 6,
+   "unit": "s",
+   "estimated": true
+  },
+  {
+   "name": "companies, fast",
+   "group": "recherche",
+   "value": 300,
+   "estimated": true
+  },
+  {
+   "name": "companies, detailed",
+   "group": "recherche",
+   "value": 2000,
+   "estimated": true
+  },
+  {
+   "name": "pages per site, fast",
+   "group": "recherche",
+   "value": 5,
+   "estimated": true
+  },
+  {
+   "name": "pages per site, detailed",
+   "group": "recherche",
+   "value": 12,
+   "estimated": true
+  }
+ ]
+}
