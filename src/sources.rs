@@ -164,13 +164,40 @@ pub fn register_address(codes: &[&str], words: Option<&str>, place: Option<&Plac
     url::Url::parse_with_params("https://recherche-entreprises.api.gouv.fr/search", a).expect("fixed address").to_string()
 }
 
-/// Names in a register answer, and how many pages there are.
-pub fn read_register(answer: &Value) -> (Vec<String>, usize) {
-    let names = answer["results"]
+#[derive(Clone, Debug, Default)]
+pub struct RegisterCompany {
+    pub name: String,
+    pub siret: String,
+    pub location: String,
+}
+
+/// Companies in a register answer, and how many pages there are.
+pub fn read_register(answer: &Value) -> (Vec<RegisterCompany>, usize) {
+    let companies = answer["results"]
         .as_array()
-        .map(|r| r.iter().filter_map(|c| c["nom_complet"].as_str().map(str::to_string)).collect())
+        .map(|r| {
+            r.iter()
+                .filter_map(|c| {
+                    let name = c["nom_complet"].as_str()?.to_string();
+                    let raw_siret = c["siege"]["siret"].as_str().or_else(|| c["siren"].as_str()).unwrap_or("");
+                    let siret = match raw_siret.len() {
+                        14 => format!("{} {} {} {}", &raw_siret[0..3], &raw_siret[3..6], &raw_siret[6..9], &raw_siret[9..14]),
+                        9 => format!("{} {} {}", &raw_siret[0..3], &raw_siret[3..6], &raw_siret[6..9]),
+                        _ => raw_siret.to_string(),
+                    };
+                    let zip = c["siege"]["code_postal"].as_str().unwrap_or("");
+                    let city = c["siege"]["libelle_commune"].as_str().unwrap_or("");
+                    let location = match (zip.is_empty(), city.is_empty()) {
+                        (false, false) => format!("{zip} {city}"),
+                        (true, false) => city.to_string(),
+                        _ => String::new(),
+                    };
+                    Some(RegisterCompany { name, siret, location })
+                })
+                .collect()
+        })
         .unwrap_or_default();
-    (names, answer["total_pages"].as_u64().unwrap_or(0) as usize)
+    (companies, answer["total_pages"].as_u64().unwrap_or(0) as usize)
 }
 
 /// Website addresses a company of that name would most likely use.
@@ -212,14 +239,38 @@ pub fn map_query(trade: &Trade, place: &Place) -> Option<String> {
     ))
 }
 
-/// (name, e-mail, website) of each business in an OpenStreetMap answer.
-pub fn read_map(answer: &Value) -> Vec<(String, Option<String>, Option<String>)> {
+#[derive(Clone, Debug, Default)]
+pub struct MapBusiness {
+    pub name: String,
+    pub email: Option<String>,
+    pub website: Option<String>,
+    pub phone: Option<String>,
+    pub siret: Option<String>,
+    pub location: Option<String>,
+}
+
+/// Businesses in an OpenStreetMap answer, with optional contact & address tags.
+pub fn read_map(answer: &Value) -> Vec<MapBusiness> {
     let Some(list) = answer["elements"].as_array() else { return Vec::new() };
     list.iter()
         .map(|e| {
             let t = &e["tags"];
             let get = |k: &str| t[k].as_str().or_else(|| t[format!("contact:{k}").as_str()].as_str()).map(str::to_string);
-            (t["name"].as_str().unwrap_or("").to_string(), get("email"), get("website"))
+            let zip = t["addr:postcode"].as_str().or_else(|| t["contact:postcode"].as_str()).unwrap_or("");
+            let city = t["addr:city"].as_str().or_else(|| t["contact:city"].as_str()).unwrap_or("");
+            let location = match (zip.is_empty(), city.is_empty()) {
+                (false, false) => Some(format!("{zip} {city}")),
+                (true, false) => Some(city.to_string()),
+                _ => None,
+            };
+            MapBusiness {
+                name: t["name"].as_str().unwrap_or("").to_string(),
+                email: get("email"),
+                website: get("website"),
+                phone: get("phone").and_then(|p| crate::extract::clean_phone(&p)),
+                siret: t["ref:FR:SIRET"].as_str().map(str::to_string),
+                location,
+            }
         })
         .collect()
 }

@@ -1,9 +1,9 @@
 //! The hunt: search pages find websites, ten readers visit them and pick up addresses.
 use crate::extract::{self, Page};
 use crate::intent::{Intent, fold};
-use crate::sources::{self, Place, Trade};
+use crate::sources::{self, Place, RegisterCompany, Trade};
 use regex::Regex;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
@@ -16,8 +16,9 @@ pub const PAGE_TIMEOUT_S: u64 = 20;
 pub const TIMEOUTS_BEFORE_SKIP: usize = 3;
 const MAX_PAGE_BYTES: u64 = 3 * 1024 * 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize, Default)]
 pub enum Mode {
+    #[default]
     Fast,
     Detailed,
 }
@@ -40,13 +41,50 @@ impl Mode {
     }
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Found {
     pub email: String,
     pub name: String,
     pub page: String,
     /// 3 = very relevant, 2 = relevant, 1 = to check
     pub rank: u8,
+    #[serde(default)]
+    pub phone: String,
+    #[serde(default)]
+    pub socials: Vec<String>,
+    #[serde(default)]
+    pub siret: String,
+    #[serde(default)]
+    pub location: String,
+}
+
+impl Found {
+    /// Absorbs higher-confidence rank and missing enrichment fields from another sighting.
+    pub fn merge_from(&mut self, other: Found) {
+        if other.rank > self.rank {
+            self.rank = other.rank;
+            if !other.name.is_empty() {
+                self.name = other.name;
+            }
+            if !other.page.is_empty() {
+                self.page = other.page;
+            }
+        }
+        if self.phone.is_empty() && !other.phone.is_empty() {
+            self.phone = other.phone;
+        }
+        if self.siret.is_empty() && !other.siret.is_empty() {
+            self.siret = other.siret;
+        }
+        if self.location.is_empty() && !other.location.is_empty() {
+            self.location = other.location;
+        }
+        for s in other.socials {
+            if !self.socials.contains(&s) {
+                self.socials.push(s);
+            }
+        }
+    }
 }
 
 pub enum Event {
@@ -87,7 +125,7 @@ const FREE_MAIL: &[&str] = &[
     "icloud.com", "me.com", "neuf.fr", "bbox.fr", "protonmail.com", "proton.me", "msn.com", "aol.com", "gmx.", "club-internet.fr",
 ];
 /// How the app introduces itself to the open data services.
-const APP_NAME: &str = "MailFinder/1.0";
+const APP_NAME: &str = "MailFinder/1.1";
 const USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -153,9 +191,17 @@ enum From {
     Register,
 }
 
+#[derive(Clone, Default)]
+struct SiteMeta {
+    phone: String,
+    socials: BTreeSet<String>,
+    siret: String,
+    location: String,
+}
+
 enum Job {
-    Site(Url, From),
-    Company(String),
+    Site(Url, From, SiteMeta),
+    Company(RegisterCompany),
 }
 
 #[derive(Default)]
@@ -173,6 +219,7 @@ struct Hunt {
     agent: ureq::Agent,
     intent: Option<Intent>,
     limits: Limits,
+    prefix: String,
     queue: Mutex<Queue>,
     wake: Condvar,
     stop: Arc<AtomicBool>,
@@ -180,7 +227,7 @@ struct Hunt {
     /// Words of the request that name the place, once known.
     place_words: std::sync::OnceLock<Vec<String>>,
     tx: Sender<Event>,
-    notify: Box<dyn Fn() + Send + Sync>,
+    notify: Arc<dyn Fn() + Send + Sync>,
 }
 
 enum Fetch {
@@ -190,14 +237,21 @@ enum Fetch {
 }
 
 pub fn start(text: String, mode: Mode, stop: Arc<AtomicBool>, tx: Sender<Event>, notify: impl Fn() + Send + Sync + 'static) {
+    let items = crate::intent::split_batch(&text);
+    let queries = if items.is_empty() { vec![text] } else { items };
+    start_batch(queries, mode, stop, tx, notify);
+}
+
+pub fn start_batch(
+    queries: Vec<String>,
+    mode: Mode,
+    stop: Arc<AtomicBool>,
+    tx: Sender<Event>,
+    notify: impl Fn() + Send + Sync + 'static,
+) {
+    let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(notify);
     std::thread::spawn(move || {
-        let site = crate::intent::as_site(&text);
-        let mut limits = mode.limits();
-        if site.is_some() {
-            // One site asked for: read it in depth.
-            limits.pages_per_site = if mode == Mode::Fast { 40 } else { 200 };
-            limits.external_per_page = 0;
-        }
+        let total = queries.len();
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(PAGE_TIMEOUT_S)))
             .timeout_connect(Some(Duration::from_secs(8)))
@@ -206,37 +260,57 @@ pub fn start(text: String, mode: Mode, stop: Arc<AtomicBool>, tx: Sender<Event>,
             .user_agent(USER_AGENT)
             .build()
             .into();
-        let hunt = Arc::new(Hunt {
-            agent,
-            intent: site.is_none().then(|| Intent::parse(&text)),
-            limits,
-            queue: Mutex::new(Queue { searching: true, ..Default::default() }),
-            wake: Condvar::new(),
-            stop,
-            found_source: AtomicBool::new(false),
-            place_words: Default::default(),
-            tx,
-            notify: Box::new(notify),
-        });
-        let workers: Vec<_> = (0..THREADS)
-            .map(|_| {
-                let h = hunt.clone();
-                std::thread::spawn(move || h.work())
-            })
-            .collect();
-        match site {
-            Some(u) => {
-                hunt.send(Event::Step(format!("Lecture du site {}", host_of(&u))));
-                hunt.push(u, From::Search);
+
+        for (idx, text) in queries.into_iter().enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                break;
             }
-            None => hunt.search(),
+            let prefix = if total > 1 {
+                format!("Lot {}/{total} ({text}) · ", idx + 1)
+            } else {
+                String::new()
+            };
+            let site = crate::intent::as_site(&text);
+            let mut limits = mode.limits();
+            if site.is_some() {
+                // One site asked for: read it in depth.
+                limits.pages_per_site = if mode == Mode::Fast { 40 } else { 200 };
+                limits.external_per_page = 0;
+            }
+            let hunt = Arc::new(Hunt {
+                agent: agent.clone(),
+                intent: site.is_none().then(|| Intent::parse(&text)),
+                limits,
+                prefix,
+                queue: Mutex::new(Queue { searching: true, ..Default::default() }),
+                wake: Condvar::new(),
+                stop: stop.clone(),
+                found_source: AtomicBool::new(false),
+                place_words: Default::default(),
+                tx: tx.clone(),
+                notify: notify.clone(),
+            });
+            let workers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let h = hunt.clone();
+                    std::thread::spawn(move || h.work())
+                })
+                .collect();
+            match site {
+                Some(u) => {
+                    hunt.step(format!("Lecture du site {}", host_of(&u)));
+                    hunt.push(u, From::Search, SiteMeta::default());
+                }
+                None => hunt.search(),
+            }
+            hunt.queue.lock().unwrap().searching = false;
+            hunt.wake.notify_all();
+            for w in workers {
+                let _ = w.join();
+            }
         }
-        hunt.queue.lock().unwrap().searching = false;
-        hunt.wake.notify_all();
-        for w in workers {
-            let _ = w.join();
-        }
-        hunt.send(Event::Done);
+        let _ = tx.send(Event::Done);
+        (notify)();
     });
 }
 
@@ -244,6 +318,11 @@ impl Hunt {
     fn send(&self, e: Event) {
         let _ = self.tx.send(e);
         (self.notify)();
+    }
+
+    fn step(&self, msg: impl Into<String>) {
+        let s = msg.into();
+        self.send(Event::Step(format!("{}{s}", self.prefix)));
     }
 
     fn stopped(&self) -> bool {
@@ -257,7 +336,7 @@ impl Hunt {
         }
     }
 
-    fn push(&self, url: Url, from: From) -> bool {
+    fn push(&self, url: Url, from: From, meta: SiteMeta) -> bool {
         let host = host_of(&url);
         let mut q = self.queue.lock().unwrap();
         if q.sites >= self.limits.sites || !q.seen_urls.insert(url.as_str().trim_end_matches('/').to_string()) {
@@ -271,9 +350,9 @@ impl Hunt {
         *visits += 1;
         q.sites += 1;
         if matches!(from, From::Search | From::Map) {
-            q.results.push_back(Job::Site(url, from));
+            q.results.push_back(Job::Site(url, from, meta));
         } else {
-            q.others.push_back(Job::Site(url, from));
+            q.others.push_back(Job::Site(url, from, meta));
         }
         drop(q);
         self.wake.notify_one();
@@ -286,7 +365,7 @@ impl Hunt {
     fn search(&self) {
         let intent = self.intent.as_ref().expect("keyword search");
         let trade = sources::trade(&intent.words);
-        self.send(Event::Step("Lecture de votre demande".into()));
+        self.step("Lecture de votre demande");
         let place = self.locate(intent);
         let _ = self.place_words.set(place.as_ref().map(|p| p.words.clone()).unwrap_or_default());
         std::thread::scope(|s| {
@@ -299,7 +378,7 @@ impl Hunt {
         if self.queue.lock().unwrap().per_host.is_empty() && !self.found_source.load(Ordering::Relaxed) && !self.stopped() {
             self.send(Event::Problem("Aucune source ne répond. Vérifiez votre connexion à Internet, puis réessayez.".into()));
         }
-        self.send(Event::Step("Lecture des sites trouvés".into()));
+        self.step("Lecture des sites trouvés");
     }
 
     fn json(&self, address: &str) -> Option<serde_json::Value> {
@@ -348,12 +427,12 @@ impl Hunt {
         let mut seen = HashSet::new();
         let mut page = 1;
         loop {
-            self.send(Event::Step(format!("Registre des entreprises {area} : {} sociétés", seen.len())));
+            self.step(format!("Registre des entreprises {area} : {} sociétés", seen.len()));
             let Some(v) = self.json(&sources::register_address(codes, words, place, page)) else { break };
-            let (names, pages) = sources::read_register(&v);
-            for n in names {
-                if seen.len() < self.limits.companies && seen.insert(n.clone()) {
-                    self.queue.lock().unwrap().others.push_back(Job::Company(n));
+            let (companies, pages) = sources::read_register(&v);
+            for c in companies {
+                if seen.len() < self.limits.companies && seen.insert(c.name.clone()) {
+                    self.queue.lock().unwrap().others.push_back(Job::Company(c));
                     self.wake.notify_one();
                     self.send(Event::Queued);
                 }
@@ -370,13 +449,28 @@ impl Hunt {
         let Some(query) = sources::map_query(trade, place) else { return };
         let address = Url::parse_with_params("https://overpass-api.de/api/interpreter", [("data", query)]).expect("fixed address");
         let Some(v) = self.json(address.as_str()) else { return };
-        for (name, email, website) in sources::read_map(&v) {
-            if let Some(m) = email.as_deref().and_then(extract::clean) {
-                let page = website.clone().unwrap_or_else(|| "https://www.openstreetmap.org".into());
-                self.send(Event::Mail(Found { email: m, name: name.clone(), page, rank: 3 }));
+        for b in sources::read_map(&v) {
+            let meta = SiteMeta {
+                phone: b.phone.clone().unwrap_or_default(),
+                socials: BTreeSet::new(),
+                siret: b.siret.clone().unwrap_or_default(),
+                location: b.location.clone().unwrap_or_default(),
+            };
+            if let Some(m) = b.email.as_deref().and_then(extract::clean) {
+                let page = b.website.clone().unwrap_or_else(|| "https://www.openstreetmap.org".into());
+                self.send(Event::Mail(Found {
+                    email: m,
+                    name: b.name.clone(),
+                    page,
+                    rank: 3,
+                    phone: meta.phone.clone(),
+                    socials: Vec::new(),
+                    siret: meta.siret.clone(),
+                    location: meta.location.clone(),
+                }));
             }
-            if let Some(u) = website.and_then(|w| Url::parse(&w).ok()).filter(|u| visitable(u) && !skipped_host(&host_of(u))) {
-                self.push(u, From::Map);
+            if let Some(u) = b.website.and_then(|w| Url::parse(&w).ok()).filter(|u| visitable(u) && !skipped_host(&host_of(u))) {
+                self.push(u, From::Map, meta);
             }
         }
     }
@@ -392,7 +486,7 @@ impl Hunt {
                 let mut seen = HashSet::new();
                 for u in extract::read_page(&html, &base).links.into_iter().filter_map(|(u, _)| unwrap_result(&u)) {
                     if seen.insert(u.to_string()) {
-                        self.push(u, From::Search);
+                        self.push(u, From::Search, SiteMeta::default());
                     }
                 }
                 self.rest(SEARCH_PAUSE_MS);
@@ -425,8 +519,8 @@ impl Hunt {
             };
             // A malformed page must never end the search.
             let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &job {
-                Job::Site(u, from) => self.visit(u, *from),
-                Job::Company(name) => self.company(name),
+                Job::Site(u, from, meta) => self.visit(u, *from, meta.clone()),
+                Job::Company(company) => self.company(company),
             }));
             self.queue.lock().unwrap().active -= 1;
             self.wake.notify_all();
@@ -434,9 +528,15 @@ impl Hunt {
         }
     }
 
-    fn company(&self, name: &str) -> bool {
+    fn company(&self, company: &RegisterCompany) -> bool {
         use std::net::ToSocketAddrs;
-        for host in sources::likely_hosts(name) {
+        let meta = SiteMeta {
+            phone: String::new(),
+            socials: BTreeSet::new(),
+            siret: company.siret.clone(),
+            location: company.location.clone(),
+        };
+        for host in sources::likely_hosts(&company.name) {
             if self.stopped() {
                 return false;
             }
@@ -453,7 +553,7 @@ impl Hunt {
                 }
             }
             if let Ok(u) = Url::parse(&format!("https://{host}/")) {
-                if self.visit(&u, From::Register) {
+                if self.visit(&u, From::Register, meta.clone()) {
                     return true;
                 }
             }
@@ -462,7 +562,7 @@ impl Hunt {
     }
 
     /// Reads one website; false when there was nothing to read or it's about something else.
-    fn visit(&self, start: &Url, from: From) -> bool {
+    fn visit(&self, start: &Url, from: From, mut meta: SiteMeta) -> bool {
         let rules = self.robots(start);
         let mut todo: Vec<(u32, Url)> = vec![(0, start.clone())];
         let mut seen: HashSet<String> = HashSet::new();
@@ -471,7 +571,7 @@ impl Hunt {
         let mut name = String::new();
         let mut host = host_of(start);
         let mut hits: Vec<bool> = self.intent.as_ref().map_or(Vec::new(), |i| vec![false; i.notions.len()]);
-        // Kept until the whole site is read: the place is often only on the legal page.
+        // Kept until the whole site is read: legal & contact details are often spread across pages.
         let mut mails: Vec<(String, String)> = Vec::new();
 
         while read < self.limits.pages_per_site && !self.stopped() {
@@ -524,6 +624,26 @@ impl Hunt {
             if name.is_empty() {
                 name = extract::display_name(&page, &host);
             }
+            if meta.phone.is_empty() {
+                if let Some(p) = page.phones.first() {
+                    meta.phone = p.clone();
+                }
+            }
+            for s in &page.socials {
+                if meta.socials.len() < 6 {
+                    meta.socials.insert(s.clone());
+                }
+            }
+            if meta.siret.is_empty() {
+                if let Some(s) = &page.siret {
+                    meta.siret = s.clone();
+                }
+            }
+            if meta.location.is_empty() {
+                if let Some(loc) = &page.location {
+                    meta.location = loc.clone();
+                }
+            }
             if let Some(i) = &self.intent {
                 for (h, now) in hits.iter_mut().zip(i.hits(&page.text)) {
                     *h |= now;
@@ -543,7 +663,8 @@ impl Hunt {
                 }
             }
             if self.intent.is_none() {
-                self.report(&mut mails, &host, &name, 1.0, from);
+                // Direct single-site crawl: emit early and re-emit enriched updates as legal/contact pages are read.
+                self.report_peek(&mails, &host, &name, 1.0, from, &meta);
             }
             self.follow(from, &page, &host, &mut todo, &seen, read == 1);
         }
@@ -555,11 +676,17 @@ impl Hunt {
             }
         }
         let share = if hits.is_empty() { 1.0 } else { hits.iter().filter(|h| **h).count() as f32 / hits.len() as f32 };
-        self.report(&mut mails, &host, &name, share, from);
+        self.report(&mut mails, &host, &name, share, from, &meta);
         read > 0
     }
 
-    fn report(&self, mails: &mut Vec<(String, String)>, host: &str, name: &str, share: f32, from: From) {
+    fn report_peek(&self, mails: &[(String, String)], host: &str, name: &str, share: f32, from: From, meta: &SiteMeta) {
+        let mut copy = mails.to_vec();
+        self.report(&mut copy, host, name, share, from, meta);
+    }
+
+    fn report(&self, mails: &mut Vec<(String, String)>, host: &str, name: &str, share: f32, from: From, meta: &SiteMeta) {
+        let socials_vec: Vec<String> = meta.socials.iter().cloned().collect();
         for (mail, page) in mails.drain(..) {
             let domain = mail.split('@').nth(1).unwrap_or("");
             let same = host == domain || host.ends_with(&format!(".{domain}")) || domain.ends_with(&format!(".{host}"));
@@ -573,8 +700,18 @@ impl Hunt {
                 _ => 1,
             };
             // On a directory the address belongs to someone else than the site itself.
-            let name = if trusted { name.to_string() } else { domain.to_string() };
-            self.send(Event::Mail(Found { email: mail, name, page, rank }));
+            let (name, phone, socials, siret, location) = if trusted {
+                (
+                    name.to_string(),
+                    meta.phone.clone(),
+                    socials_vec.clone(),
+                    meta.siret.clone(),
+                    meta.location.clone(),
+                )
+            } else {
+                (domain.to_string(), String::new(), Vec::new(), String::new(), String::new())
+            };
+            self.send(Event::Mail(Found { email: mail, name, page, rank, phone, socials, siret, location }));
         }
     }
 
@@ -603,7 +740,7 @@ impl Hunt {
                 todo.push((cost, u.clone()));
             } else if first && from == From::Search && outside < self.limits.external_per_page && !skipped_host(&h) {
                 if let Ok(home) = u.join("/") {
-                    if self.push(home, From::Link) {
+                    if self.push(home, From::Link, SiteMeta::default()) {
                         outside += 1;
                     }
                 }

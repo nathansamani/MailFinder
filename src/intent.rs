@@ -196,6 +196,62 @@ pub fn as_site(text: &str) -> Option<url::Url> {
     crate::extract::known_tld(&tld).then_some(u)
 }
 
+/// Splits pasted lines or a `.txt`/`.csv` file into clean queries or website URLs.
+pub fn split_batch(raw: &str) -> Vec<String> {
+    const HEADERS: &[&str] = &[
+        "url", "urls", "site", "sites", "website", "web", "domaine", "domain", "requete", "recherche", "query",
+        "queries", "entreprise", "nom",
+    ];
+    let text = raw.trim_start_matches('\u{feff}');
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // If a line contains semicolons/tabs (CSV or inline batch), either extract URL cells or each query item.
+        if line.contains(';') || line.contains('\t') {
+            let cells: Vec<&str> = line
+                .split([';', '\t'])
+                .map(|c| c.trim().trim_matches('"').trim_matches('\''))
+                .filter(|c| !c.is_empty())
+                .collect();
+            // If one of the cells is a website URL (e.g. a multi-column CSV row), pick the URL cell(s);
+            // otherwise treat every cell as a separate search item (`traiteur bordeaux ; fleuriste nantes`).
+            let url_cells: Vec<&str> = cells.iter().copied().filter(|c| as_site(c).is_some()).collect();
+            let chosen = if !url_cells.is_empty() { url_cells } else { cells };
+            for item in chosen {
+                push_batch_item(item, HEADERS, &mut seen, &mut out);
+            }
+        } else if line.contains(',') && line.split(',').any(|c| as_site(c.trim().trim_matches('"')).is_some()) {
+            for cell in line.split(',').map(|c| c.trim().trim_matches('"')) {
+                if as_site(cell).is_some() {
+                    push_batch_item(cell, HEADERS, &mut seen, &mut out);
+                }
+            }
+        } else {
+            push_batch_item(line.trim_matches('"'), HEADERS, &mut seen, &mut out);
+        }
+    }
+    out
+}
+
+fn push_batch_item(item: &str, headers: &[&str], seen: &mut std::collections::HashSet<String>, out: &mut Vec<String>) {
+    let cleaned = item.trim();
+    if cleaned.is_empty() || cleaned.contains('@') {
+        return;
+    }
+    let key = fold(cleaned);
+    if headers.contains(&key.as_str()) {
+        return;
+    }
+    if seen.insert(key) {
+        out.push(cleaned.to_string());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,5 +276,14 @@ mod tests {
     fn addresses_are_recognised() {
         assert!(as_site("www.exemple.fr").is_some());
         assert!(as_site("photographe lyon").is_none());
+    }
+
+    #[test]
+    fn batch_splits_lines_semicolons_and_csv() {
+        let input = "\u{feff}Entreprise;Site\n\"Studio Sud\";\"https://studio-sud.fr\"\nphotographe lyon; traiteur bordeaux\n# commentaire\nphotographe lyon";
+        assert_eq!(
+            split_batch(input),
+            vec!["https://studio-sud.fr", "photographe lyon", "traiteur bordeaux"]
+        );
     }
 }
